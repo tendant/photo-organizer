@@ -183,6 +183,11 @@ Implausible dates (before 1990, in the future) go to `undated/`.
   effects). Other files (`.cue`, `.m3u`, `.nfo`, `.lrc`) stay in the source. `prune-sources
   --type music` retires the sources afterwards. A scan now records the music formats too, so
   rescan folders you want `prune-sources` to check.
+- **`fix-music-tags <folder>... [--apply] [--report FILE]`.** Old MP3 tags are often GBK or
+  Shift-JIS text labelled ISO-8859-1, so players show "ÐíÎ¡" for "许巍". This rewrites those text
+  frames as Unicode with the same recovery as organize (ID3v2.2 tags become v2.3; a file with only
+  an ID3v1 tag gets an ID3v2 tag built from it; the audio and ID3v1 tag stay as they were). Preview
+  by default; run it on the library, then rescan the folder, sync the backup and rescan your player.
 - **Saved plans.** `--save-plan FILE` (preview only) records every copy. `--plan FILE
   --apply` then copies exactly those files, even if new photos appeared since. Before
   copying it re-checks: if a source file is gone or changed, or a target name is now
