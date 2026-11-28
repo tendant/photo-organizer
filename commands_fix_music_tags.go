@@ -69,8 +69,8 @@ func printFixTagsUsage() {
 	fmt.Fprintf(os.Stderr, "  - Preview by default: lists what would change and writes nothing.\n")
 	fmt.Fprintf(os.Stderr, "  - Run it on the music LIBRARY, not on your only copy: the files change, so their\n")
 	fmt.Fprintf(os.Stderr, "    hashes change. Rescan the folder and sync the backup afterwards.\n")
-	fmt.Fprintf(os.Stderr, "  - Only ID3v2.3/2.4 frames are touched; ID3v1-only files and other formats are\n")
-	fmt.Fprintf(os.Stderr, "    reported, not changed. Text that is still unreadable after recovery is left alone.\n")
+	fmt.Fprintf(os.Stderr, "  - ID3v2.2 tags become ID3v2.3, and a file with only an ID3v1 tag gets an ID3v2 tag\n")
+	fmt.Fprintf(os.Stderr, "    built from it. Text that is still unreadable after recovery is left alone.\n")
 }
 
 // tagChange is one text frame that was (or would be) rewritten.
@@ -85,7 +85,8 @@ type fixOutcome struct {
 	changes    []tagChange
 	unreadable int    // frames still garbled after recovery
 	skipReason string // why the file was not looked at (unsupported tag layout)
-	id3v1Only  bool   // no ID3v2 tag, but a non-ASCII ID3v1 tag that players may show garbled
+	id3v1Only  bool   // no ID3v2 tag, and a non-ASCII ID3v1 tag we could not recover
+	v1         bool   // the new tag is built from the ID3v1 tag and goes in front of the audio
 	err        error
 	oldTag     []byte // the tag as read in the preview
 	newTag     []byte // the replacement tag (header + frames + padding)
@@ -157,7 +158,7 @@ func runFixMusicTags(args []string) error {
 		fmt.Fprintf(os.Stderr, "  Still unreadable after recovery (left as is): %s frames\n", formatCount(unreadable))
 	}
 	if v1 > 0 {
-		fmt.Fprintf(os.Stderr, "  ID3v1-only files with non-ASCII text (not changed): %s\n", formatCount(v1))
+		fmt.Fprintf(os.Stderr, "  ID3v1-only files with non-ASCII text we could not recover (not changed): %s\n", formatCount(v1))
 	}
 	for reason, n := range skipped {
 		fmt.Fprintf(os.Stderr, "  Not handled (%s): %s files\n", reason, formatCount(n))
@@ -271,7 +272,7 @@ func inspectMP3(path string) *fixOutcome {
 		return o
 	}
 	if string(head[:3]) != "ID3" {
-		o.id3v1Only = id3v1HasHighBytes(f)
+		inspectID3v1(f, o)
 		return o
 	}
 	size := syncsafe(head[6:10])
@@ -279,7 +280,11 @@ func inspectMP3(path string) *fixOutcome {
 		o.skipReason = "implausible tag size"
 		return o
 	}
-	tag := make([]byte, 10+size)
+	total := 10 + size
+	if head[3] == 4 && head[5]&0x10 != 0 {
+		total += 10 // footer
+	}
+	tag := make([]byte, total)
 	copy(tag, head)
 	if _, err := io.ReadFull(f, tag[10:]); err != nil {
 		o.err = err
@@ -300,22 +305,31 @@ func inspectMP3(path string) *fixOutcome {
 	return o
 }
 
-// id3v1HasHighBytes reports a 128-byte ID3v1 tag at the end holding non-ASCII text.
-func id3v1HasHighBytes(f *os.File) bool {
+// inspectID3v1 handles a file with no ID3v2 tag: a non-ASCII ID3v1 tag gets an ID3v2 tag built
+// from it (the new tag goes in front of the audio; oldTag stays empty).
+func inspectID3v1(f *os.File, o *fixOutcome) {
 	st, err := f.Stat()
 	if err != nil || st.Size() < 128 {
-		return false
+		return
 	}
 	t := make([]byte, 128)
-	if _, err := f.ReadAt(t, st.Size()-128); err != nil || string(t[:3]) != "TAG" {
-		return false
+	if _, err := f.ReadAt(t, st.Size()-128); err != nil || string(t[:3]) != "TAG" || !hasHighByte(t[3:93]) {
+		return
 	}
-	for _, b := range t[3:93] { // title, artist, album
-		if b >= 0x80 {
-			return true
+	jp := false
+	for _, r := range filepath.Base(filepath.Dir(o.path)) + filepath.Base(o.path) {
+		if isKana(r) {
+			jp = true
+			break
 		}
 	}
-	return false
+	newTag, changes, unreadable := fixID3v1(t, jp)
+	o.unreadable = unreadable
+	if len(changes) == 0 {
+		o.id3v1Only = true // non-ASCII, but nothing we can recover
+		return
+	}
+	o.changes, o.newTag, o.v1 = changes, newTag, true
 }
 
 func syncsafe(b []byte) int {
@@ -328,25 +342,67 @@ func putSyncsafe(n int) []byte {
 
 // fixID3v2Tag returns the tag with its mislabelled text frames re-encoded, the changes made, the
 // number of frames that stay unreadable, and a reason when the tag layout is not handled. The
-// returned tag is nil when nothing changes.
+// returned tag is nil when nothing changes. Old ID3v2.2 tags are rewritten as ID3v2.3, and
+// unsynchronised or extended-header tags come back plain, because the rewrite replaces the
+// whole tag.
 func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadable int, reason string) {
 	if len(tag) < 10 || string(tag[:3]) != "ID3" {
 		return nil, nil, 0, "no ID3v2 tag"
 	}
 	major, flags := tag[3], tag[5]
-	if major != 3 && major != 4 {
+	if major < 2 || major > 4 {
 		return nil, nil, 0, fmt.Sprintf("ID3v2.%d", major)
 	}
-	if flags&0xF0 != 0 { // unsynchronisation, extended header, experimental, footer
-		return nil, nil, 0, "unsynchronised or extended tag"
+	size := syncsafe(tag[6:10])
+	if len(tag) < 10+size {
+		return nil, nil, 0, "damaged tag"
 	}
-	body := tag[10:]
+	body := tag[10 : 10+size]
+	origLen := len(body)
+	unsync4 := false
+	if flags&0x80 != 0 {
+		if major == 4 {
+			unsync4 = true // each frame is unsynchronised on its own; undone frame by frame below
+		} else {
+			body = deunsync(body)
+		}
+	}
+	outMajor := major
+	switch major {
+	case 2:
+		if flags&0x40 != 0 {
+			return nil, nil, 0, "compressed ID3v2.2 tag"
+		}
+		var why string
+		if body, why = convertV22Frames(body); why != "" {
+			return nil, nil, 0, why
+		}
+		outMajor = 3
+	default:
+		if flags&0x20 != 0 {
+			return nil, nil, 0, "experimental ID3v2 tag"
+		}
+		if flags&0x40 != 0 { // extended header: dropped by the rewrite
+			skip := 0
+			if len(body) >= 4 {
+				if major == 4 {
+					skip = syncsafe(body[:4])
+				} else {
+					skip = 4 + int(body[0])<<24 + int(body[1])<<16 + int(body[2])<<8 + int(body[3])
+				}
+			}
+			if skip < 4 || skip > len(body) {
+				return nil, nil, 0, "damaged extended header"
+			}
+			body = body[skip:]
+		}
+	}
 	var frames []byte
 	pos := 0
 	for pos+10 <= len(body) && body[pos] != 0 {
 		id := string(body[pos : pos+4])
 		var size int
-		if major == 4 {
+		if outMajor == 4 {
 			size = syncsafe(body[pos+4 : pos+8])
 		} else {
 			size = int(body[pos+4])<<24 | int(body[pos+5])<<16 | int(body[pos+6])<<8 | int(body[pos+7])
@@ -357,6 +413,10 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 		}
 		raw := body[pos:end]
 		fbody := body[pos+10 : end]
+		if unsync4 {
+			fbody = deunsync(fbody)
+			raw = append(append(append([]byte(id), putSyncsafe(len(fbody))...), body[pos+8], body[pos+9]), fbody...)
+		}
 		plainFlags := body[pos+8] == 0 && body[pos+9] == 0
 		if id[0] == 'T' && id != "TXXX" && plainFlags && len(fbody) >= 2 && fbody[0] == 0 {
 			text := bytes.TrimRight(fbody[1:], "\x00")
@@ -366,7 +426,7 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 				switch {
 				case rec != view && !looksGarbled(rec):
 					changes = append(changes, tagChange{frame: id, before: view, after: rec})
-					raw = reencodeTextFrame(major, id, rec)
+					raw = reencodeTextFrame(outMajor, id, rec)
 				case looksGarbled(view):
 					unreadable++
 				}
@@ -378,15 +438,122 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 	if len(changes) == 0 {
 		return nil, nil, unreadable, ""
 	}
-	pad := len(body) - len(frames)
+	pad := origLen - len(frames)
 	if pad < 0 {
 		pad = 0 // the tag grows; the audio moves
 	}
-	out = append(out, tag[:6]...)
-	out = append(out, putSyncsafe(len(frames)+pad)...)
+	return buildTagHeader(outMajor, len(frames)+pad, frames, pad), changes, unreadable, ""
+}
+
+func buildTagHeader(major byte, size int, frames []byte, pad int) []byte {
+	out := []byte{'I', 'D', '3', major, 0, 0}
+	out = append(out, putSyncsafe(size)...)
 	out = append(out, frames...)
-	out = append(out, make([]byte, pad)...)
-	return out, changes, unreadable, ""
+	return append(out, make([]byte, pad)...)
+}
+
+// deunsync undoes ID3 unsynchronisation: every 0xFF 0x00 becomes 0xFF.
+func deunsync(b []byte) []byte {
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); i++ {
+		out = append(out, b[i])
+		if b[i] == 0xFF && i+1 < len(b) && b[i+1] == 0 {
+			i++
+		}
+	}
+	return out
+}
+
+// v22Frames maps ID3v2.2 three-letter frame IDs to their ID3v2.3 names.
+var v22Frames = map[string]string{
+	"TT1": "TIT1", "TT2": "TIT2", "TT3": "TIT3", "TP1": "TPE1", "TP2": "TPE2", "TP3": "TPE3", "TP4": "TPE4",
+	"TAL": "TALB", "TRK": "TRCK", "TPA": "TPOS", "TYE": "TYER", "TDA": "TDAT", "TIM": "TIME", "TCO": "TCON",
+	"TCM": "TCOM", "TXT": "TEXT", "TLA": "TLAN", "TLE": "TLEN", "TPB": "TPUB", "TCR": "TCOP", "TEN": "TENC",
+	"TBP": "TBPM", "TCP": "TCMP", "TKE": "TKEY", "TSS": "TSSE", "TOT": "TOAL", "TOA": "TOPE", "TOL": "TOLY", "TOR": "TORY",
+	"TRC": "TSRC", "TFT": "TFLT", "TMT": "TMED", "TRD": "TRDA", "TSI": "TSIZ", "TXX": "TXXX", "TOF": "TOFN",
+	"COM": "COMM", "ULT": "USLT", "UFI": "UFID", "POP": "POPM", "CNT": "PCNT", "WXX": "WXXX",
+	"WAF": "WOAF", "WAR": "WOAR", "WAS": "WOAS", "WCM": "WCOM", "WCP": "WCOP", "WPB": "WPUB",
+}
+
+// convertV22Frames turns ID3v2.2 frames into ID3v2.3 frames. Frames with no ID3v2.3 equivalent
+// stop the conversion, so nothing is dropped silently.
+func convertV22Frames(body []byte) ([]byte, string) {
+	var out []byte
+	pos := 0
+	for pos+6 <= len(body) && body[pos] != 0 {
+		id := string(body[pos : pos+3])
+		size := int(body[pos+3])<<16 | int(body[pos+4])<<8 | int(body[pos+5])
+		end := pos + 6 + size
+		if end > len(body) {
+			return nil, "damaged frame"
+		}
+		data := body[pos+6 : end]
+		pos = end
+		var id4 string
+		if id == "PIC" {
+			// enc, 3-letter image format, picture type, description, data -> enc, MIME type, ...
+			if len(data) < 5 {
+				return nil, "damaged frame"
+			}
+			mime := "image/" + strings.ToLower(string(data[1:4]))
+			if mime == "image/jpg" {
+				mime = "image/jpeg"
+			}
+			data = append(append(append([]byte{data[0]}, mime...), 0), data[4:]...)
+			id4 = "APIC"
+		} else if id4 = v22Frames[id]; id4 == "" {
+			return nil, "ID3v2.2 frame with no ID3v2.3 equivalent (" + id + ")"
+		}
+		out = append(out, id4...)
+		n := len(data)
+		out = append(out, byte(n>>24), byte(n>>16), byte(n>>8), byte(n), 0, 0)
+		out = append(out, data...)
+	}
+	return out, ""
+}
+
+// fixID3v1 builds an ID3v2.3 tag from a non-ASCII ID3v1 tag (the last 128 bytes of the file),
+// recovering Chinese or Japanese text. The ID3v1 tag stays where it is. Nothing is returned when
+// no field changes.
+func fixID3v1(t []byte, jp bool) (tag []byte, changes []tagChange, unreadable int) {
+	if len(t) != 128 || string(t[:3]) != "TAG" {
+		return nil, nil, 0
+	}
+	field := func(b []byte) []byte {
+		if i := bytes.IndexByte(b, 0); i >= 0 {
+			b = b[:i]
+		}
+		return bytes.TrimRight(b, " ")
+	}
+	var frames []byte
+	add := func(id string, raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		view := latin1String(raw)
+		rec := recoverLegacyText(view, jp)
+		switch {
+		case looksGarbled(rec):
+			unreadable++
+			return
+		case rec != view:
+			changes = append(changes, tagChange{frame: id, before: view, after: rec})
+		}
+		frames = append(frames, reencodeTextFrame(3, id, rec)...)
+	}
+	add("TIT2", field(t[3:33]))
+	add("TPE1", field(t[33:63]))
+	add("TALB", field(t[63:93]))
+	if len(changes) == 0 {
+		return nil, nil, unreadable
+	}
+	if y := field(t[93:97]); len(y) == 4 && !hasHighByte(y) {
+		add("TYER", y)
+	}
+	if t[125] == 0 && t[126] != 0 { // ID3v1.1 track number
+		add("TRCK", []byte(fmt.Sprint(t[126])))
+	}
+	return buildTagHeader(3, len(frames)+256, frames, 256), changes, unreadable
 }
 
 func hasHighByte(b []byte) bool {
@@ -443,9 +610,19 @@ func rewriteMP3Tag(ctx context.Context, o *fixOutcome) error {
 		return err
 	}
 	// The tag must still be the one we planned from.
-	cur := make([]byte, len(o.oldTag))
-	if _, err := io.ReadFull(src, cur); err != nil || !bytes.Equal(cur, o.oldTag) {
-		return errors.New("the tag changed since the preview; not touching it")
+	if o.v1 {
+		head := make([]byte, 3)
+		if _, err := io.ReadFull(src, head); err != nil || string(head) == "ID3" {
+			return errors.New("the file changed since the preview; not touching it")
+		}
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	} else {
+		cur := make([]byte, len(o.oldTag))
+		if _, err := io.ReadFull(src, cur); err != nil || !bytes.Equal(cur, o.oldTag) {
+			return errors.New("the tag changed since the preview; not touching it")
+		}
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(o.path), organizeTmpPrefix+"*")
 	if err != nil {
