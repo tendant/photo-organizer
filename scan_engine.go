@@ -74,8 +74,16 @@ var videoExts = map[string]bool{
 }
 
 var audioExts = map[string]bool{
-	".wav": true,
-	".mp3": true,
+	".wav":  true,
+	".mp3":  true,
+	".m4a":  true,
+	".flac": true,
+	".wma":  true,
+	".ogg":  true,
+	".ape":  true,
+	".aac":  true,
+	".opus": true,
+	".aiff": true,
 }
 
 var sidecarExts = map[string]bool{

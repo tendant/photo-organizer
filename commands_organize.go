@@ -66,6 +66,7 @@ const (
 	kindAll   mediaKind = iota // everything organize understands (default)
 	kindPhoto                  // groups that contain a photo (RAW+JPG, Live Photo pairs stay whole)
 	kindVideo                  // groups with video and no photo
+	kindMusic                  // groups of songs (no photo or video), filed by artist and album
 )
 
 func (k mediaKind) String() string {
@@ -74,6 +75,8 @@ func (k mediaKind) String() string {
 		return "photo"
 	case kindVideo:
 		return "video"
+	case kindMusic:
+		return "music"
 	}
 	return "all"
 }
@@ -83,7 +86,7 @@ func (k mediaKind) String() string {
 // (and their .lrf/.thm sidecars) is a video group; anything else (audio) is
 // "other" and only handled by --type all.
 func groupKind(files []sourceFile) mediaKind {
-	video := false
+	video, music := false, false
 	for _, f := range files {
 		ext := strings.ToLower(filepath.Ext(f.path))
 		if photoExts[ext] {
@@ -92,9 +95,15 @@ func groupKind(files []sourceFile) mediaKind {
 		if videoExts[ext] {
 			video = true
 		}
+		if isMusicExt(ext) {
+			music = true
+		}
 	}
 	if video {
 		return kindVideo
+	}
+	if music {
+		return kindMusic
 	}
 	return kindAll
 }
@@ -142,6 +151,9 @@ type organizePlan struct {
 	jan1             map[string]int     // EXIF dates that fall on January 1st
 	videoZone        *time.Location     // --video-tz in effect (nil: as written)
 	videoShifted     int                // copied videos filed under a different day because of it
+	untaggedMusic    int                // --type music: songs filed by folder and file name, not by tags
+	coverArt         int                // --type music: artwork files that follow their album
+	coverSkipped     int                // artwork left behind because its folder holds several albums
 	kind             mediaKind          // --type in effect
 	otherKindFiles   int                // files left for the other --type run
 }
@@ -225,17 +237,19 @@ func parseOrganizeArgs(args []string) (organizeOptions, error) {
 		case "--type":
 			opts.kindSet = true
 			if i+1 >= len(args) {
-				return opts, errors.New("--type needs 'photo', 'video' or 'all'")
+				return opts, errors.New("--type needs 'photo', 'video', 'music' or 'all'")
 			}
 			switch strings.ToLower(args[i+1]) {
 			case "photo", "photos":
 				opts.kind = kindPhoto
 			case "video", "videos":
 				opts.kind = kindVideo
+			case "music":
+				opts.kind = kindMusic
 			case "all":
 				opts.kind = kindAll
 			default:
-				return opts, fmt.Errorf("unknown type %q (use photo, video or all)", args[i+1])
+				return opts, fmt.Errorf("unknown type %q (use photo, video, music or all)", args[i+1])
 			}
 			i++
 		case "--save-plan", "--plan":
@@ -261,12 +275,15 @@ func parseOrganizeArgs(args []string) (organizeOptions, error) {
 			opts.sources = append(opts.sources, args[i])
 		}
 	}
+	if opts.kind == kindMusic && (opts.byMonth || opts.byFolder) {
+		return opts, errors.New("--type music always files by artist and album; do not combine it with --layout")
+	}
 	return opts, nil
 }
 
 func printOrganizeUsage() {
 	fmt.Fprintf(os.Stderr, "\n🗂  ORGANIZE PHOTOS BY DATE\n\n")
-	fmt.Fprintf(os.Stderr, "Usage: photo-organizer organize <folder> [<folder>...] --dest <library> [--apply] [--layout day|month|folder] [--type photo|video|all] [--move]\n       photo-organizer organize --plan <file> [--apply] [--check-files]\n\n")
+	fmt.Fprintf(os.Stderr, "Usage: photo-organizer organize <folder> [<folder>...] --dest <library> [--apply] [--layout day|month|folder] [--type photo|video|music|all] [--move]\n       photo-organizer organize --plan <file> [--apply] [--check-files]\n\n")
 	fmt.Fprintf(os.Stderr, "Examples:\n")
 	fmt.Fprintf(os.Stderr, "  photo-organizer organize /data/Photos-All --dest /tankm1/media/Library\n")
 	fmt.Fprintf(os.Stderr, "  photo-organizer organize ~/Pictures /mnt/usb/DCIM --dest ~/Library --apply\n\n")
@@ -292,7 +309,10 @@ func printOrganizeUsage() {
 	fmt.Fprintf(os.Stderr, "    every byte; quick samples anything over 1 MB.\n")
 	fmt.Fprintf(os.Stderr, "  - --type photo|video|all: handle only photos or only videos (default all). Use it to keep\n")
 	fmt.Fprintf(os.Stderr, "    them in separate libraries. A RAW+JPG pair or a Live Photo's .mov counts as a photo;\n")
-	fmt.Fprintf(os.Stderr, "    photo and video runs never overlap. Audio is only handled by 'all'.\n")
+	fmt.Fprintf(os.Stderr, "    photo and video runs never overlap. Other audio (.wav) is only handled by 'all'.\n")
+	fmt.Fprintf(os.Stderr, "  - --type music: files songs (.mp3 .m4a .flac .ogg .wma .ape ...) as Artist/Album (Year)/NN Title.ext\n")
+	fmt.Fprintf(os.Stderr, "    from their tags, else from the folder and file names (Unknown Artist). Cover art in a\n")
+	fmt.Fprintf(os.Stderr, "    folder follows its album. Give it its own library, e.g. --dest <library>/music.\n")
 	fmt.Fprintf(os.Stderr, "  - --video-tz utc|local|<zone>: phones record video times in UTC, so an evening clip can\n")
 	fmt.Fprintf(os.Stderr, "    land on the next day. 'local' uses this computer's zone; or name one (Europe/Paris).\n")
 	fmt.Fprintf(os.Stderr, "    Default utc = as written. Photos (EXIF) are never shifted.\n")
@@ -639,6 +659,7 @@ type planner struct {
 	plannedSrc   map[string]string    // planned library path -> source it comes from
 	plannedBySrc map[string]string    // source path -> library path it will have
 	dirDate      map[string]time.Time // --layout folder: earliest dated clip of each source folder
+	albumOf      map[string]string    // --type music: source folder -> album folder ("" when it holds several albums)
 }
 
 func buildOrganizePlan(sources []string, dest string, opts organizeOptions, showProgress bool) (*organizePlan, error) {
@@ -650,10 +671,15 @@ func buildOrganizePlan(sources []string, dest string, opts organizeOptions, show
 
 	found := scanSources(sources, showProgress)
 	otherKindFiles := 0
+	covers := map[string][]sourceFile{} // --type music: album artwork by source folder
 	if opts.kind != kindAll {
 		for k, files := range found.groups {
 			if groupKind(files) != opts.kind {
-				otherKindFiles += len(files)
+				if opts.kind == kindMusic && len(files) == 1 && isCoverArt(filepath.Base(files[0].path)) {
+					covers[filepath.Dir(files[0].path)] = append(covers[filepath.Dir(files[0].path)], files[0])
+				} else {
+					otherKindFiles += len(files)
+				}
 				delete(found.groups, k)
 			}
 		}
@@ -681,6 +707,7 @@ func buildOrganizePlan(sources []string, dest string, opts organizeOptions, show
 	pl := &planner{
 		dest: dest, opts: opts, plan: plan, idx: idx, taken: taken, hs: hs,
 		plannedSrc: map[string]string{}, plannedBySrc: map[string]string{},
+		albumOf: map[string]string{},
 	}
 
 	prog := newProgressReporter("Examining", unitFiles, totalFiles, totalFiles, showProgress)
@@ -699,7 +726,7 @@ func buildOrganizePlan(sources []string, dest string, opts organizeOptions, show
 		parallelDo(opts.jobs, len(keys), func(i int) {
 			files := found.groups[keys[i]]
 			sort.Slice(files, func(a, b int) bool { return files[a].path < files[b].path })
-			all[i] = analyzeGroup(files, opts.videoTZ, hashOf, dates)
+			all[i] = analyzeGroup(files, opts.kind, opts.videoTZ, hashOf, dates)
 		})
 		pl.dirDate = earliestDatePerFolder(all)
 	}
@@ -716,7 +743,7 @@ func buildOrganizePlan(sources []string, dest string, opts organizeOptions, show
 			parallelDo(opts.jobs, len(infos), func(i int) {
 				files := found.groups[keys[start+i]]
 				sort.Slice(files, func(a, b int) bool { return files[a].path < files[b].path })
-				infos[i] = analyzeGroup(files, opts.videoTZ, hashOf, dates)
+				infos[i] = analyzeGroup(files, opts.kind, opts.videoTZ, hashOf, dates)
 			})
 		}
 		pl.warmDigests(infos)
@@ -726,6 +753,9 @@ func buildOrganizePlan(sources []string, dest string, opts organizeOptions, show
 		}
 	}
 	prog.Done(fmt.Sprintf("Examined %s files", formatCount(int(totalFiles))))
+	if opts.kind == kindMusic {
+		pl.planCoverArt(covers)
+	}
 	plan.dateCacheHits = dates.hits
 	if err := dates.save(); err != nil {
 		fmt.Fprintf(os.Stderr, "Warning: could not save the date cache (next run will be slower): %v\n", err)
@@ -760,10 +790,11 @@ type groupInfo struct {
 	hashes          []string
 	date            time.Time
 	source          dateSource
-	dayShifted      bool // --video-tz moved the lead video to another day
+	dayShifted      bool       // --video-tz moved the lead video to another day
+	music           *musicInfo // --type music: tags of the lead song; decides folder and name
 }
 
-func analyzeGroup(files []sourceFile, videoTZ *time.Location, hashOf func(sourceFile) string, dates *dateCache) *groupInfo {
+func analyzeGroup(files []sourceFile, kind mediaKind, videoTZ *time.Location, hashOf func(sourceFile) string, dates *dateCache) *groupInfo {
 	g := &groupInfo{}
 	for _, f := range files {
 		if isSidecarExt(filepath.Ext(f.path)) {
@@ -795,6 +826,11 @@ func analyzeGroup(files []sourceFile, videoTZ *time.Location, hashOf func(source
 			}
 		}
 		g.hashes[i], _ = processFile(f.path)
+	}
+	if kind == kindMusic {
+		mi := readMusicInfo(g.media[g.lead].path) // songs are filed by tags, not by date
+		g.music = &mi
+		return g
 	}
 	zone := ""
 	if videoTZ != nil {
@@ -869,6 +905,16 @@ func (pl *planner) planGroup(g *groupInfo) {
 	if pl.opts.byFolder {
 		folder = pl.unitFolder(filepath.Dir(media[lead].path))
 	}
+	if g.music != nil {
+		folder = musicFolder(*g.music)
+		hasDate = false
+		srcDir := filepath.Dir(media[lead].path)
+		if prev, seen := pl.albumOf[srcDir]; seen && prev != folder {
+			pl.albumOf[srcDir] = "" // several albums in one folder: artwork cannot be assigned
+		} else if !seen {
+			pl.albumOf[srcDir] = folder
+		}
+	}
 
 	// placed records where each source file's content lives (or will live) in
 	// the library, so sidecars can be put beside it.
@@ -899,13 +945,23 @@ func (pl *planner) planGroup(g *groupInfo) {
 			continue
 		}
 
-		dst := uniqueDestination(filepath.Join(pl.dest, folder), filepath.Base(f.path), pl.taken)
+		name := filepath.Base(f.path)
+		if g.music != nil {
+			name = musicFileName(*g.music, name)
+		}
+		dst := uniqueDestination(filepath.Join(pl.dest, folder), name, pl.taken)
 		pl.reserve(dst, f.path)
 		pl.idx[k] = append(pl.idx[k], f.path) // later copies of this content in the run are duplicates
 		placed[f.path] = dst
 
 		plan.addCopy(plannedCopy{src: f.path, dst: dst, size: f.size, hash: hashes[i], mtime: f.mtime, date: date, hasDate: hasDate},
 			strings.SplitN(folder, string(filepath.Separator), 2)[0])
+		if g.music != nil {
+			if !g.music.tagged {
+				plan.untaggedMusic++
+			}
+			continue
+		}
 		if !hasDate {
 			plan.undated++
 		}
@@ -1156,7 +1212,15 @@ func printOrganizePlan(p *organizePlan, dest string, apply bool) {
 	if p.emptySkipped > 0 {
 		fmt.Fprintf(os.Stderr, "Skipping %s empty (0-byte) files\n", formatCount(p.emptySkipped))
 	}
-	if p.kind != kindAll {
+	if p.kind == kindMusic {
+		fmt.Fprintf(os.Stderr, "Only music in this run (--type music): %s other files (photos, videos, documents) were not looked at;\n"+
+			"   album artwork follows its songs (%s copied, %s left because the folder holds several albums).\n",
+			formatCount(p.otherKindFiles), formatCount(p.coverArt), formatCount(p.coverSkipped))
+		if p.untaggedMusic > 0 {
+			fmt.Fprintf(os.Stderr, "⚠  %s songs have no tags and are filed by their folder and file names (artist: %s)\n",
+				formatCount(p.untaggedMusic), unknownArtist)
+		}
+	} else if p.kind != kindAll {
 		other := "video"
 		if p.kind == kindVideo {
 			other = "photo"
@@ -1175,7 +1239,9 @@ func printOrganizePlan(p *organizePlan, dest string, apply bool) {
 		fmt.Fprintf(os.Stderr, "Found %d leftover temp file(s) from an interrupted run; --apply removes the ones older than %s\n",
 			len(p.staleTmp), staleTmpAge)
 	}
-	p.printDateSummary()
+	if p.kind != kindMusic {
+		p.printDateSummary()
+	}
 	if len(p.junkDirs) > 0 {
 		fmt.Fprintf(os.Stderr, "Skipped system/thumbnail folders: %s\n", topCounts(p.junkDirs, 6))
 	}
@@ -1210,9 +1276,20 @@ func printOrganizePlan(p *organizePlan, dest string, apply bool) {
 			folders = append(folders, f)
 		}
 		sort.Strings(folders)
-		fmt.Fprintf(os.Stderr, "\nBy year:\n")
-		for _, f := range folders {
-			fmt.Fprintf(os.Stderr, "  %-8s %s files\n", f, formatCount(p.byFolder[f]))
+		if p.kind == kindMusic {
+			sort.SliceStable(folders, func(i, j int) bool { return p.byFolder[folders[i]] > p.byFolder[folders[j]] })
+			fmt.Fprintf(os.Stderr, "\n%s artists; the largest:\n", formatCount(len(folders)))
+			for i, f := range folders {
+				if i == 12 {
+					break
+				}
+				fmt.Fprintf(os.Stderr, "  %-40s %s files\n", f, formatCount(p.byFolder[f]))
+			}
+		} else {
+			fmt.Fprintf(os.Stderr, "\nBy year:\n")
+			for _, f := range folders {
+				fmt.Fprintf(os.Stderr, "  %-8s %s files\n", f, formatCount(p.byFolder[f]))
+			}
 		}
 	}
 	if !apply && len(p.copies) > 0 {
@@ -1668,4 +1745,49 @@ func manifestHashLookup(sources []string, hits *int) func(sourceFile) string {
 		return nil
 	}
 	return func(sf sourceFile) string { return f(sf.path, sf.size, sf.mtime) }
+}
+
+// planCoverArt copies each folder's cover images into the album folder its songs were filed in.
+// A folder whose songs went to several albums is skipped: the artwork would be in the wrong one.
+func (pl *planner) planCoverArt(covers map[string][]sourceFile) {
+	dirs := make([]string, 0, len(covers))
+	for d := range covers {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	for _, d := range dirs {
+		album := pl.albumOf[d]
+		files := covers[d]
+		if album == "" {
+			pl.plan.coverSkipped += len(files)
+			continue
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].path < files[j].path })
+		for _, f := range files {
+			if f.size == 0 {
+				continue
+			}
+			hash, _ := processFile(f.path)
+			if hash == "" {
+				pl.plan.unreadable = append(pl.plan.unreadable, f.path)
+				continue
+			}
+			target := filepath.Join(pl.dest, album, filepath.Base(f.path))
+			if pl.taken[strings.ToLower(target)] {
+				existing := target
+				if from, ok := pl.plannedSrc[target]; ok {
+					existing = from
+				}
+				if sameContent(existing, f.path) {
+					pl.plan.duplicates++
+					pl.plan.duplicateBytes += f.size
+					continue
+				}
+			}
+			dst := uniqueDestination(filepath.Join(pl.dest, album), filepath.Base(f.path), pl.taken)
+			pl.reserve(dst, f.path)
+			pl.plan.addCopy(plannedCopy{src: f.path, dst: dst, size: f.size, hash: hash, mtime: f.mtime}, "")
+			pl.plan.coverArt++
+		}
+	}
 }

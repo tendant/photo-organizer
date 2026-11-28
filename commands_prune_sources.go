@@ -95,7 +95,7 @@ func parsePruneArgs(args []string) (pruneOptions, error) {
 			i++
 		case "--type":
 			opts.typeSet = true
-			if err := need(i, "'photo', 'video' or 'all'"); err != nil {
+			if err := need(i, "'photo', 'video', 'music' or 'all'"); err != nil {
 				return opts, err
 			}
 			switch strings.ToLower(args[i+1]) {
@@ -103,10 +103,12 @@ func parsePruneArgs(args []string) (pruneOptions, error) {
 				opts.kind = kindPhoto
 			case "video", "videos":
 				opts.kind = kindVideo
+			case "music":
+				opts.kind = kindMusic
 			case "all":
 				opts.kind = kindAll
 			default:
-				return opts, fmt.Errorf("unknown type %q (use photo, video or all)", args[i+1])
+				return opts, fmt.Errorf("unknown type %q (use photo, video, music or all)", args[i+1])
 			}
 			i++
 		case "--jobs":
@@ -150,7 +152,7 @@ func parsePruneArgs(args []string) (pruneOptions, error) {
 
 func printPruneUsage() {
 	fmt.Fprintf(os.Stderr, "Usage: photo-organizer prune-sources <source>... --library DIR --backup DIR [--backup DIR]\n")
-	fmt.Fprintf(os.Stderr, "                                     [--type photo|video|all] [--report FILE] [--jobs N]\n")
+	fmt.Fprintf(os.Stderr, "                                     [--type photo|video|music|all] [--report FILE] [--jobs N]\n")
 	fmt.Fprintf(os.Stderr, "                                     [--holding DIR [--holding DIR]... --apply] [--from-report FILE]\n")
 	fmt.Fprintf(os.Stderr, "                                     [--verify manifest|bytes]\n\n")
 	fmt.Fprintf(os.Stderr, "Finds source files that have a byte-identical copy in the library AND in a backup.\n")

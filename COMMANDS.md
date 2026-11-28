@@ -171,6 +171,18 @@ Implausible dates (before 1990, in the future) go to `undated/`.
   for the other run. Not valid with `--plan`: set it with `--save-plan`.
   Example: `organize /data/Photos-All --type photo --dest /lib/photos --verify full`,
   then `--type video --dest /lib/videos`. Add `--verify full` when you want every byte compared.
+- **Music.** `--type music` files songs (`.mp3 .m4a .flac .ogg .wma .ape .aac .opus .aiff`) as
+  `Artist/Album (Year)/NN Title.ext` instead of by date, so give it its own library
+  (`--dest /lib/music`). Artist, album, year, track and title come from the file's tags (ID3,
+  MP4, FLAC, Ogg; the album artist wins on compilations; multi-disc albums get `1-01 Title`).
+  Songs without tags, and tags that were decoded with the wrong character set (old Chinese or
+  Japanese tags), fall back to the file and folder names: `Artist - Title` gives the artist,
+  otherwise `Unknown Artist/<folder>/`. Cover images (`cover`, `folder`, `front`, `back`,
+  `albumart*`) follow their songs into the album folder; a folder holding several albums
+  leaves its artwork behind. `--layout` is refused. `.wav` is never music (recordings, sound
+  effects). Other files (`.cue`, `.m3u`, `.nfo`, `.lrc`) stay in the source. `prune-sources
+  --type music` retires the sources afterwards. A scan now records the music formats too, so
+  rescan folders you want `prune-sources` to check.
 - **Saved plans.** `--save-plan FILE` (preview only) records every copy. `--plan FILE
   --apply` then copies exactly those files, even if new photos appeared since. Before
   copying it re-checks: if a source file is gone or changed, or a target name is now
