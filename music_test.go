@@ -6,6 +6,9 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // id3 builds a minimal ID3v2.3 tag followed by a little fake audio.
@@ -260,6 +263,140 @@ func TestOrganizeMusicFilesWMAAndAPEByTheirTags(t *testing.T) {
 	for _, want := range []string{"刘若英/年华 (2005)/07 给我.wma", "Sleater-Kinney/No Cities to Love (2015)/04 Fade.ape"} {
 		if !got[want] {
 			t.Errorf("missing %s; have %v", want, got)
+		}
+	}
+}
+
+func gbk(t *testing.T, s string) string {
+	t.Helper()
+	b, err := simplifiedchinese.GBK.NewEncoder().String(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestRecoverGBKTags(t *testing.T) {
+	// ID3v2 text labelled ISO-8859-1 arrives as one rune per byte.
+	latin1 := func(b string) string {
+		r := make([]rune, len(b))
+		for i := 0; i < len(b); i++ {
+			r[i] = rune(b[i])
+		}
+		return string(r)
+	}
+	for _, want := range []string{"许巍", "周杰伦", "天鹅之旅", "刘若英 - 年华", "Jay 周杰伦"} {
+		raw := gbk(t, want)
+		if got := recoverLegacyText(latin1(raw), false); got != want {
+			t.Errorf("latin-1 view of %q recovered as %q", want, got)
+		}
+		if got := recoverLegacyText(raw, false); got != want { // ID3v1: raw bytes
+			t.Errorf("raw bytes of %q recovered as %q", want, got)
+		}
+	}
+	for _, same := range []string{"Éthiopiques 4", "Sérénade à Montréal", "Beyoncé", "Mörsin", "Augé", "许巍", "plain ascii", "été", "Café del Mar"} {
+		if got := recoverLegacyText(same, false); got != same {
+			t.Errorf("%q must be left alone, got %q", same, got)
+		}
+	}
+}
+
+func TestOrganizeMusicGBKTagsFiledAsChinese(t *testing.T) {
+	home := t.TempDir()
+	src := filepath.Join(home, "src")
+	lib := filepath.Join(home, "Library", "music")
+	writeFile(t, filepath.Join(src, "disc", "01.mp3"), id3(map[string]string{
+		"TIT2": gbk(t, "天鹅之旅"), "TPE1": gbk(t, "许巍"), "TALB": gbk(t, "时光漫步"), "TRCK": "1", "TYER": "2002"}))
+	if out, code := runCLIWithHome(t, home, "organize", src, "--dest", lib, "--type", "music", "--apply", "--no-progress"); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if got := strings.Join(listFiles(t, lib), ","); got != "许巍/时光漫步 (2002)/01 天鹅之旅.mp3" {
+		t.Errorf("got %s", got)
+	}
+}
+
+func sjis(t *testing.T, s string) string {
+	t.Helper()
+	b, err := japanese.ShiftJIS.NewEncoder().String(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func eucjp(t *testing.T, s string) string {
+	t.Helper()
+	b, err := japanese.EUCJP.NewEncoder().String(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func latin1View(b string) string {
+	r := make([]rune, len(b))
+	for i := 0; i < len(b); i++ {
+		r[i] = rune(b[i])
+	}
+	return string(r)
+}
+
+func TestRecoverJapaneseTags(t *testing.T) {
+	for _, want := range []string{"宇多田ヒカル", "ありがとう", "久石譲 - もののけ姫", "モーニング娘。", "ビジリバ"} {
+		if got := recoverLegacyText(latin1View(sjis(t, want)), false); got != want {
+			t.Errorf("shift-jis %q recovered as %q", want, got)
+		}
+		if got := recoverLegacyText(sjis(t, want), false); got != want { // ID3v1 raw bytes
+			t.Errorf("shift-jis raw %q recovered as %q", want, got)
+		}
+		if strings.ContainsAny(want, "ヒカルありがとうビジリバモニング娘もののけ姫ー") && !strings.ContainsAny(want, "宇久石譲娘姫") {
+			// kana-only text is identical in EUC-JP and GB2312, so GBK reads it correctly
+			if got := recoverLegacyText(latin1View(eucjp(t, want)), false); got != want {
+				t.Errorf("euc-jp kana %q recovered as %q", want, got)
+			}
+		}
+	}
+	// Kanji-only Japanese is ambiguous with Chinese, and Chinese wins: GBK accepts the bytes.
+	// What matters is that Chinese is never turned into Japanese.
+	// Chinese must keep winning over a Japanese reading.
+	for _, want := range []string{"许巍", "周杰伦", "天鹅之旅"} {
+		if got := recoverLegacyText(latin1View(gbk(t, want)), true); got != want {
+			t.Errorf("chinese %q read as %q even with a Japanese hint", want, got)
+		}
+	}
+}
+
+func TestOrganizeMusicJapaneseTagsFiledAsJapanese(t *testing.T) {
+	home := t.TempDir()
+	src := filepath.Join(home, "src")
+	lib := filepath.Join(home, "Library", "music")
+	writeFile(t, filepath.Join(src, "disc", "01.mp3"), id3(map[string]string{
+		"TIT2": sjis(t, "ありがとう"), "TPE1": sjis(t, "宇多田ヒカル"), "TALB": sjis(t, "初恋"), "TRCK": "3", "TYER": "2001"}))
+	if out, code := runCLIWithHome(t, home, "organize", src, "--dest", lib, "--type", "music", "--apply", "--no-progress"); code != 0 {
+		t.Fatalf("exit %d:\n%s", code, out)
+	}
+	if got := strings.Join(listFiles(t, lib), ","); !strings.HasPrefix(got, "宇多田ヒカル/") || !strings.Contains(got, "03 ありがとう.mp3") {
+		t.Errorf("got %s", got)
+	}
+}
+
+// Simplified Chinese that contains a hiragana "の" (common in site names) must stay Chinese
+// even when the folder name has kana too.
+func TestRecoverChineseWithHiraganaStaysChinese(t *testing.T) {
+	for _, want := range []string{"应许之地 风の轩音乐世界 www.7765.com", "铁之贝克", "风の轩"} {
+		for _, jp := range []bool{false, true} {
+			if got := recoverLegacyText(latin1View(gbk(t, want)), jp); got != want {
+				t.Errorf("jp=%v: %q recovered as %q", jp, want, got)
+			}
+		}
+	}
+}
+
+// Traditional Chinese written as GBK (lead bytes 0x81-0xA0) must not be rejected.
+func TestRecoverTraditionalChineseGBK(t *testing.T) {
+	for _, want := range []string{"張國榮", "寶兒", "周杰倫", "鄧麗君"} {
+		if got := recoverLegacyText(latin1View(gbk(t, want)), false); got != want {
+			t.Errorf("traditional %q recovered as %q", want, got)
 		}
 	}
 }

@@ -1,13 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dhowden/tag"
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/japanese"
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 // Music is filed by what it is, not by when it was made: Artist/Album (Year)/NN Title.ext.
@@ -41,12 +47,19 @@ type musicInfo struct {
 func readMusicInfo(path string) musicInfo {
 	var mi musicInfo
 	if rt, ok := readRawTags(path); ok {
-		mi.artist = usableTag(rt.albumArtist)
-		if mi.artist == "" {
-			mi.artist = usableTag(rt.artist)
+		jp := false
+		for _, r := range filepath.Base(filepath.Dir(path)) + filepath.Base(path) {
+			if isKana(r) {
+				jp = true
+				break
+			}
 		}
-		mi.album = usableTag(rt.album)
-		mi.title = usableTag(rt.title)
+		mi.artist = usableTag(rt.albumArtist, jp)
+		if mi.artist == "" {
+			mi.artist = usableTag(rt.artist, jp)
+		}
+		mi.album = usableTag(rt.album, jp)
+		mi.title = usableTag(rt.title, jp)
 		mi.year, mi.track, mi.disc, mi.discs = rt.year, rt.track, rt.disc, rt.discs
 		mi.tagged = mi.artist != "" || mi.album != "" || mi.title != ""
 	}
@@ -196,16 +209,121 @@ func isCoverArt(name string) bool {
 	return strings.HasPrefix(stem, "albumart")
 }
 
-// usableTag trims a tag value and drops it when it looks like text decoded with the wrong
-// character set (old Chinese or Japanese tags read as Latin-1): the file and folder names are
-// then a better source.
-func usableTag(s string) string {
-	s = strings.TrimSpace(s)
+// usableTag trims a tag value, recovers Chinese or Japanese text stored in a legacy character
+// set, and drops the value when it still looks garbled: the file and folder names are then a
+// better source. jp says the song's own file or folder name contains kana, which makes a
+// Japanese reading of ambiguous bytes the better guess.
+func usableTag(s string, jp bool) string {
+	s = recoverLegacyText(strings.TrimSpace(s), jp)
 	if looksGarbled(s) {
 		return ""
 	}
 	return s
 }
+
+// legacyBytes returns the original bytes of a tag value that was decoded as ISO-8859-1 (one
+// rune per byte) or arrived raw (ID3v1), and false for text that is already real Unicode.
+func legacyBytes(s string) ([]byte, bool) {
+	if !utf8.ValidString(s) {
+		return []byte(s), true // raw bytes from an ID3v1 tag
+	}
+	raw := make([]byte, 0, len(s))
+	for _, r := range s {
+		if r > 0xFF {
+			return nil, false // real Unicode (already Chinese or Japanese, UTF-16, UTF-8 ...)
+		}
+		raw = append(raw, byte(r))
+	}
+	return raw, true
+}
+
+func isKana(r rune) bool { return r >= 0x3040 && r <= 0x30FF }
+
+func countKana(s string) (kana, halfWidth int) {
+	for _, r := range s {
+		if isKana(r) {
+			kana++
+		}
+		if r >= 0xFF61 && r <= 0xFF9F { // half-width katakana: what Chinese bytes look like as Shift-JIS
+			halfWidth++
+		}
+	}
+	return
+}
+
+func hasHan(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeClean decodes with enc and reports false on any invalid byte sequence.
+func decodeClean(enc *encoding.Decoder, raw []byte) (string, bool) {
+	out, err := enc.Bytes(raw)
+	if err != nil || !utf8.Valid(out) || bytes.ContainsRune(out, utf8.RuneError) {
+		return "", false
+	}
+	return string(out), true
+}
+
+// recoverLegacyText repairs old tags written in a legacy character set but labelled
+// ISO-8859-1, which readers show as "ÐíÎ¡" instead of "许巍". Chinese comes first:
+//   - GBK (simplified and traditional) is used whenever every byte forms a valid character and
+//     the result has a Chinese character or kana, unless the bytes are clearly Japanese;
+//   - they are clearly Japanese when read as Shift-JIS they give full-width kana and no
+//     half-width katakana (kana only exist in Japanese; Chinese bytes read as Shift-JIS give
+//     half-width katakana). Shift-JIS is then used;
+//   - EUC-JP is the last resort, for kanji that GBK rejected, and only when the file or folder
+//     name has kana (jp). GB2312 holds the same kana as EUC-JP, so EUC-JP kana text already
+//     reads correctly as GBK, as does Chinese text containing "の".
+//
+// At least two non-ASCII bytes are needed. Real European text such as "Sérénade à Montréal"
+// is not valid in these sets, so it is left alone.
+func recoverLegacyText(s string, jp bool) string {
+	raw, ok := legacyBytes(s)
+	if !ok {
+		return s
+	}
+	high := 0
+	for _, b := range raw {
+		if b >= 0x80 {
+			high++
+		}
+	}
+	if high < 2 {
+		return s
+	}
+	japaneseKana := ""
+	if out, ok := decodeClean(jpShiftJIS.NewDecoder(), raw); ok {
+		if kana, half := countKana(out); kana > 0 && half == 0 {
+			japaneseKana = out
+		}
+	}
+	if out, ok := decodeClean(simplifiedchinese.GBK.NewDecoder(), raw); ok && japaneseKana == "" {
+		if kana, _ := countKana(out); hasHan(out) || kana > 0 {
+			return out
+		}
+	}
+	if japaneseKana != "" {
+		return japaneseKana
+	}
+	if jp {
+		if out, ok := decodeClean(jpEUCJP.NewDecoder(), raw); ok && hasHan(out) {
+			if _, half := countKana(out); half == 0 {
+				return out
+			}
+		}
+	}
+	return s
+}
+
+var (
+	jpShiftJIS = japanese.ShiftJIS
+	jpEUCJP    = japanese.EUCJP
+)
 
 // looksGarbled reports replacement characters or a run of three accented Latin-1 symbols,
 // which real text in any language almost never contains.
