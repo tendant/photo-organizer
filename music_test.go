@@ -400,3 +400,12 @@ func TestRecoverTraditionalChineseGBK(t *testing.T) {
 		}
 	}
 }
+
+func TestMusicFolderDoesNotRepeatTheYear(t *testing.T) {
+	if got := musicFolder(musicInfo{artist: "A", album: "Unknown Album (1972)", year: 1972}); got != "A/Unknown Album (1972)" {
+		t.Errorf("got %s", got)
+	}
+	if got := musicFolder(musicInfo{artist: "A", album: "Album", year: 1972}); got != "A/Album (1972)" {
+		t.Errorf("got %s", got)
+	}
+}

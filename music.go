@@ -172,8 +172,8 @@ func musicFolder(mi musicInfo) string {
 	if album == "" {
 		album = unknownAlbum
 	}
-	if mi.year > 0 {
-		album = fmt.Sprintf("%s (%d)", album, mi.year)
+	if suffix := fmt.Sprintf(" (%d)", mi.year); mi.year > 0 && !strings.HasSuffix(album, suffix) {
+		album += suffix // not twice: a folder organised earlier already ends with its year
 	}
 	return filepath.Join(artist, album)
 }
