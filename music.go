@@ -11,8 +11,8 @@ import (
 )
 
 // Music is filed by what it is, not by when it was made: Artist/Album (Year)/NN Title.ext.
-// Tags come from the file (ID3, MP4, FLAC, Ogg); formats the tag reader does not know (.wma,
-// .ape) and files without tags fall back to the folder and file names.
+// Tags come from the file (ID3, MP4, FLAC, Ogg via the tag library; APEv2 and ASF/WMA via
+// music_tags.go); files without tags fall back to the folder and file names.
 
 const (
 	unknownArtist = "Unknown Artist"
@@ -40,20 +40,15 @@ type musicInfo struct {
 // readMusicInfo reads a song's tags and fills the gaps from its folder and file name.
 func readMusicInfo(path string) musicInfo {
 	var mi musicInfo
-	if f, err := os.Open(path); err == nil {
-		if m, err := tag.ReadFrom(f); err == nil {
-			mi.artist = usableTag(m.AlbumArtist())
-			if mi.artist == "" {
-				mi.artist = usableTag(m.Artist())
-			}
-			mi.album = usableTag(m.Album())
-			mi.title = usableTag(m.Title())
-			mi.year = m.Year()
-			mi.track, _ = m.Track()
-			mi.disc, mi.discs = m.Disc()
-			mi.tagged = mi.artist != "" || mi.album != "" || mi.title != ""
+	if rt, ok := readRawTags(path); ok {
+		mi.artist = usableTag(rt.albumArtist)
+		if mi.artist == "" {
+			mi.artist = usableTag(rt.artist)
 		}
-		f.Close()
+		mi.album = usableTag(rt.album)
+		mi.title = usableTag(rt.title)
+		mi.year, mi.track, mi.disc, mi.discs = rt.year, rt.track, rt.disc, rt.discs
+		mi.tagged = mi.artist != "" || mi.album != "" || mi.title != ""
 	}
 	stem := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 	if mi.artist == "" {
@@ -78,6 +73,28 @@ func readMusicInfo(path string) musicInfo {
 		mi.artist = unknownArtist
 	}
 	return mi
+}
+
+// readRawTags reads a song's tags: the tag library first (ID3, MP4, FLAC, Ogg), then our own
+// readers for APEv2 (.ape) and ASF (.wma).
+func readRawTags(path string) (rawTags, bool) {
+	if f, err := os.Open(path); err == nil {
+		m, err := tag.ReadFrom(f)
+		f.Close()
+		if err == nil {
+			rt := rawTags{artist: m.Artist(), albumArtist: m.AlbumArtist(), album: m.Album(), title: m.Title(), year: m.Year()}
+			rt.track, _ = m.Track()
+			rt.disc, rt.discs = m.Disc()
+			return rt, true
+		}
+	}
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".ape":
+		return readAPETags(path)
+	case ".wma":
+		return readASFTags(path)
+	}
+	return rawTags{}, false
 }
 
 var (
