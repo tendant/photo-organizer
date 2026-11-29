@@ -257,3 +257,20 @@ func TestFixMusicTagsCancelledLeavesFileAndNoTemp(t *testing.T) {
 		t.Errorf("temp files left behind: %v", left)
 	}
 }
+
+func TestFixID3v24GBKLabelledUTF8AndFFPadding(t *testing.T) {
+	fr := func(id string, body []byte) []byte {
+		return append(append([]byte(id), putSyncsafe(len(body))...), append([]byte{0, 0}, body...)...)
+	}
+	frames := append(fr("TIT2", append([]byte{3}, []byte(gbk(t, "寂寞包厢"))...)), fr("TRCK", []byte{0, '1'})...)
+	body := append(frames, bytes.Repeat([]byte{0xFF}, 20)...) // 0xFF padding instead of zeros
+	tg := append([]byte{'I', 'D', '3', 4, 0, 0}, putSyncsafe(len(body))...)
+	tg = append(tg, body...)
+	out, ch, _, why := fixID3v2Tag(tg, false)
+	if why != "" || len(ch) != 1 {
+		t.Fatalf("reason=%q changes=%+v", why, ch)
+	}
+	if m, err := tag2(out); err != nil || m.Title() != "寂寞包厢" {
+		t.Errorf("title: %v %v", m, err)
+	}
+}

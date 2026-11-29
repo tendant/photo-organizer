@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // fix-music-tags repairs MP3 files whose ID3v2 text frames are GBK or Shift-JIS bytes labelled
@@ -275,7 +276,7 @@ func inspectMP3(path string) *fixOutcome {
 		inspectID3v1(f, o)
 		return o
 	}
-	size := syncsafe(head[6:10])
+	size := tagSize(head[6:10])
 	if size > 64<<20 {
 		o.skipReason = "implausible tag size"
 		return o
@@ -336,6 +337,15 @@ func syncsafe(b []byte) int {
 	return int(b[0]&0x7f)<<21 | int(b[1]&0x7f)<<14 | int(b[2]&0x7f)<<7 | int(b[3]&0x7f)
 }
 
+// tagSize reads the ID3v2 header size. It is syncsafe, but some writers store a plain big-endian
+// number; a byte with the high bit set shows which one it is.
+func tagSize(b []byte) int {
+	if (b[0]|b[1]|b[2]|b[3])&0x80 != 0 {
+		return int(b[0])<<24 | int(b[1])<<16 | int(b[2])<<8 | int(b[3])
+	}
+	return syncsafe(b)
+}
+
 func putSyncsafe(n int) []byte {
 	return []byte{byte(n >> 21 & 0x7f), byte(n >> 14 & 0x7f), byte(n >> 7 & 0x7f), byte(n & 0x7f)}
 }
@@ -353,7 +363,7 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 	if major < 2 || major > 4 {
 		return nil, nil, 0, fmt.Sprintf("ID3v2.%d", major)
 	}
-	size := syncsafe(tag[6:10])
+	size := tagSize(tag[6:10])
 	if len(tag) < 10+size {
 		return nil, nil, 0, "damaged tag"
 	}
@@ -399,7 +409,7 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 	}
 	var frames []byte
 	pos := 0
-	for pos+10 <= len(body) && body[pos] != 0 {
+	for pos+10 <= len(body) && body[pos] != 0 && body[pos] != 0xFF { // 0xFF bytes are padding in some tags
 		id := string(body[pos : pos+4])
 		var size int
 		if outMajor == 4 {
@@ -418,7 +428,8 @@ func fixID3v2Tag(tag []byte, jp bool) (out []byte, changes []tagChange, unreadab
 			raw = append(append(append([]byte(id), putSyncsafe(len(fbody))...), body[pos+8], body[pos+9]), fbody...)
 		}
 		plainFlags := body[pos+8] == 0 && body[pos+9] == 0
-		if id[0] == 'T' && id != "TXXX" && plainFlags && len(fbody) >= 2 && fbody[0] == 0 {
+		// Encoding 0 is ISO-8859-1; some writers label GBK bytes as UTF-8 (3), which is not valid UTF-8.
+		if id[0] == 'T' && id != "TXXX" && plainFlags && len(fbody) >= 2 && (fbody[0] == 0 || fbody[0] == 3 && !utf8.Valid(fbody[1:])) {
 			text := bytes.TrimRight(fbody[1:], "\x00")
 			if bytes.IndexByte(text, 0) < 0 && hasHighByte(text) {
 				view := latin1String(text)
