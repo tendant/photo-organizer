@@ -409,3 +409,12 @@ func TestMusicFolderDoesNotRepeatTheYear(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+func TestRecoverLegacyTextLeavesAccentedEuropeanNames(t *testing.T) {
+	for _, s := range []string{"H\xe9l\xe8ne S\xe9gara", "Beyonc\xe9 Knowles", "Caf\xe9 del Mar", "Mot\xf6rhead"} {
+		in := latin1String([]byte(s))
+		if got := recoverLegacyText(in, false); got != in {
+			t.Errorf("%q became %q", in, got)
+		}
+	}
+}

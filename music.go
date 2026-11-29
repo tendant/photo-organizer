@@ -302,7 +302,9 @@ func recoverLegacyText(s string, jp bool) string {
 			japaneseKana = out
 		}
 	}
-	if out, ok := decodeClean(simplifiedchinese.GBK.NewDecoder(), raw); ok && japaneseKana == "" {
+	// Real GBK text has a pair of high bytes somewhere. "Hélène Ségara" is also valid GBK, but
+	// only as "é"+"l" and "è"+"n" pairs with an ASCII second byte, so it is left alone.
+	if out, ok := decodeClean(simplifiedchinese.GBK.NewDecoder(), raw); ok && japaneseKana == "" && hasHighPair(raw) {
 		if kana, _ := countKana(out); hasHan(out) || kana > 0 {
 			return out
 		}
@@ -318,6 +320,15 @@ func recoverLegacyText(s string, jp bool) string {
 		}
 	}
 	return s
+}
+
+func hasHighPair(raw []byte) bool {
+	for i := 1; i < len(raw); i++ {
+		if raw[i-1] >= 0x80 && raw[i] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }
 
 var (
