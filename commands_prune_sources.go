@@ -23,21 +23,23 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 type pruneOptions struct {
-	sources  []string
-	library  string
-	backups  []string
-	holdings []string // --holding (repeatable): one per filesystem the sources live on
-	report   string
-	fromRep  string
-	apply    bool
-	kind     mediaKind
-	typeSet  bool
-	byBytes  bool // --verify bytes: compare file contents instead of trusting manifest hashes
-	jobs     int
-	progress progressMode
+	sources    []string
+	library    string
+	backups    []string
+	holdings   []string // --holding (repeatable): one per filesystem the sources live on
+	report     string
+	fromRep    string
+	apply      bool
+	kind       mediaKind
+	typeSet    bool
+	byBytes    bool // --verify bytes: compare file contents instead of trusting manifest hashes
+	audioMatch bool // --audio-match: MP3s with rewritten tags match on their audio data
+	jobs       int
+	progress   progressMode
 }
 
 func parsePruneArgs(args []string) (pruneOptions, error) {
@@ -87,6 +89,8 @@ func parsePruneArgs(args []string) (pruneOptions, error) {
 				return opts, fmt.Errorf("unknown verify mode %q (use manifest or bytes)", args[i+1])
 			}
 			i++
+		case "--audio-match":
+			opts.audioMatch = true
 		case "--from-report":
 			if err := need(i, "a report file"); err != nil {
 				return opts, err
@@ -154,7 +158,7 @@ func printPruneUsage() {
 	fmt.Fprintf(os.Stderr, "Usage: photo-organizer prune-sources <source>... --library DIR --backup DIR [--backup DIR]\n")
 	fmt.Fprintf(os.Stderr, "                                     [--type photo|video|music|all] [--report FILE] [--jobs N]\n")
 	fmt.Fprintf(os.Stderr, "                                     [--holding DIR [--holding DIR]... --apply] [--from-report FILE]\n")
-	fmt.Fprintf(os.Stderr, "                                     [--verify manifest|bytes]\n\n")
+	fmt.Fprintf(os.Stderr, "                                     [--verify manifest|bytes] [--audio-match]\n\n")
 	fmt.Fprintf(os.Stderr, "Finds source files that have a byte-identical copy in the library AND in a backup.\n")
 	fmt.Fprintf(os.Stderr, "Preview by default. With --apply the files are MOVED into --holding (same relative\n")
 	fmt.Fprintf(os.Stderr, "paths); nothing is deleted. Delete the holding folder yourself once you are sure.\n")
@@ -163,6 +167,9 @@ func printPruneUsage() {
 	fmt.Fprintf(os.Stderr, "    modified time still equal the manifest row. The hash covers the size plus the first and\n")
 	fmt.Fprintf(os.Stderr, "    last 32 KB (and the full hash where both rows have one).\n")
 	fmt.Fprintf(os.Stderr, "  - --verify bytes compares every byte of the source, library and backup file instead (slow).\n")
+	fmt.Fprintf(os.Stderr, "  - --audio-match (with --verify manifest) also accepts an MP3 whose audio data is the same as an MP3\n")
+	fmt.Fprintf(os.Stderr, "    in the library and in a backup although its tags differ (after fix-music-tags). The ID3 tags\n")
+	fmt.Fprintf(os.Stderr, "    are ignored; only MP3s that could match are read.\n")
 	fmt.Fprintf(os.Stderr, "  - Library and backup must be on different devices.\n")
 	fmt.Fprintf(os.Stderr, "  - Sidecars, files of the other --type and unverified files are always kept.\n")
 	fmt.Fprintf(os.Stderr, "  - --from-report FILE reuses the byte comparison of an earlier preview (its --report file):\n")
@@ -194,14 +201,15 @@ func (v pruneVerdict) String() string {
 }
 
 type pruneItem struct {
-	path    string
-	root    string
-	size    int64
-	verdict pruneVerdict
-	libCopy string
-	bakCopy string
-	moved   bool
-	moveErr error
+	path      string
+	root      string
+	size      int64
+	verdict   pruneVerdict
+	libCopy   string
+	bakCopy   string
+	audioOnly bool // matched on the MP3 audio only: the tags differ from the copies
+	moved     bool
+	moveErr   error
 }
 
 // sizeIndex maps file size -> media files of that size under a folder.
@@ -329,6 +337,9 @@ func runPruneSources(args []string) error {
 		printPruneUsage()
 		return err
 	}
+	if opts.audioMatch && opts.byBytes {
+		return errors.New("--audio-match works with --verify manifest, not --verify bytes")
+	}
 	if err := checkPruneLayout(opts); err != nil {
 		return err
 	}
@@ -347,6 +358,11 @@ func runPruneSources(args []string) error {
 		items = collectPruneItems(opts, showProgress)
 		if err := verifyByManifest(items, opts); err != nil {
 			return err
+		}
+		if opts.audioMatch {
+			fmt.Fprintf(os.Stderr, "Matching MP3s with rewritten tags by their audio data...\n")
+			n := audioMatchItems(items, opts)
+			fmt.Fprintf(os.Stderr, "  %s MP3s match on audio only (tags differ from the library copy).\n", formatCount(n))
 		}
 		return finishPrune(items, opts)
 	}
@@ -493,6 +509,15 @@ func printPruneSummary(items []*pruneItem, opts pruneOptions) {
 	}
 	fmt.Fprintf(os.Stderr, "  Safe to remove (identical copy in library and backup): %s files, %s\n",
 		formatCount(count[pruneSafe]), formatSize(size[pruneSafe]))
+	audioOnly := 0
+	for _, it := range items {
+		if it.verdict == pruneSafe && it.audioOnly {
+			audioOnly++
+		}
+	}
+	if audioOnly > 0 {
+		fmt.Fprintf(os.Stderr, "    of which %s MP3s match on audio only (the tags in the library differ)\n", formatCount(audioOnly))
+	}
 	for _, v := range []pruneVerdict{pruneNoLibrary, pruneNoBackup, pruneSidecar, pruneUnreadable, pruneChanged, pruneNotFresh, pruneNotInManifest, pruneApplePhotos} {
 		if count[v] > 0 {
 			fmt.Fprintf(os.Stderr, "  Kept — %-15s %s files, %s\n", v.String()+":", formatCount(count[v]), formatSize(size[v]))
@@ -528,9 +553,13 @@ func writePruneReport(path string, items []*pruneItem) error {
 	}
 	defer f.Close()
 	w := csv.NewWriter(f)
-	w.Write([]string{"source_path", "size_bytes", "verdict", "library_copy", "backup_copy"})
+	w.Write([]string{"source_path", "size_bytes", "verdict", "library_copy", "backup_copy", "match"})
 	for _, it := range items {
-		w.Write([]string{it.path, strconv.FormatInt(it.size, 10), it.verdict.String(), it.libCopy, it.bakCopy})
+		match := "bytes"
+		if it.audioOnly {
+			match = "audio"
+		}
+		w.Write([]string{it.path, strconv.FormatInt(it.size, 10), it.verdict.String(), it.libCopy, it.bakCopy, match})
 	}
 	w.Flush()
 	return w.Error()
@@ -702,6 +731,10 @@ func loadPruneReport(opts pruneOptions) ([]*pruneItem, error) {
 		st, err := os.Stat(path)
 		return err == nil && st.Mode().IsRegular() && st.Size() == size && !st.ModTime().After(written)
 	}
+	unmodified := func(path string, written time.Time) bool {
+		st, err := os.Stat(path)
+		return err == nil && st.Mode().IsRegular() && !st.ModTime().After(written)
+	}
 	within := func(path string, dirs ...string) bool {
 		for _, d := range dirs {
 			if pathWithin(path, filepath.Clean(d)) {
@@ -731,8 +764,14 @@ func loadPruneReport(opts pruneOptions) ([]*pruneItem, error) {
 		}
 		switch r[2] {
 		case pruneSafe.String():
-			ok := within(it.libCopy, opts.library) && within(it.bakCopy, opts.backups...) &&
-				unchanged(it.path, size) && unchanged(it.libCopy, size) && unchanged(it.bakCopy, size)
+			audio := len(r) > 5 && r[5] == "audio"
+			ok := within(it.libCopy, opts.library) && within(it.bakCopy, opts.backups...) && unchanged(it.path, size)
+			if audio { // the copies have other tags, so another size: they only have to exist untouched
+				it.audioOnly = true
+				ok = ok && unmodified(it.libCopy, written) && unmodified(it.bakCopy, written)
+			} else {
+				ok = ok && unchanged(it.libCopy, size) && unchanged(it.bakCopy, size)
+			}
 			if ok {
 				it.verdict = pruneSafe
 			} else {
